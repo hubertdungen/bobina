@@ -29,6 +29,7 @@ from typing import Any
 import agente
 import lexicon
 import lojas
+import sso  # login único: o utilizador vem do Authelia (ver sso.py)
 
 ROOT = Path(__file__).resolve().parent
 VERSAO = "1.22.0"
@@ -892,6 +893,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     # ------------------------------------------------------------------ auth --
     def sessao(self) -> dict | None:
+        # Atrás do Caddy o Authelia já autenticou o pedido: entra-se sem formulário.
+        ident = sso.proxy_identity(self.headers)
+        if ident and ident["email"]:
+            u = linha("SELECT id,email,criado_em FROM users WHERE email=?", (ident["email"],))
+            if u:
+                return u
         bruto = self.headers.get("Cookie")
         if not bruto:
             return None
@@ -1141,7 +1148,18 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json({"ok": True}, extra=self._cookie(tok))
 
         if caminho == "/api/auth/login":
-            us = verifica_user(corpo.get("email") or "", corpo.get("password") or "")
+            # Login único: utilizador ou email + a password do Authelia; a password local
+            # antiga só vale se o Authelia estiver em baixo. (O campo chama-se «email» por
+            # compatibilidade, mas aceita o utilizador.)
+            quem = str(corpo.get("email") or "").strip()
+            ip = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or self.client_address[0]
+            estado, ident = sso.check_login(quem, corpo.get("password") or "", ip)
+            us = None
+            if estado == "ok" and ident and ident["email"]:
+                us = linha("SELECT * FROM users WHERE email=?", (ident["email"],))
+            elif estado == "down":
+                alvo = sso.OWNER["email"] if sso.alias_username(quem) == sso.OWNER["username"] else quem
+                us = verifica_user(alvo, corpo.get("password") or "")
             if not us:
                 return self.erro("credenciais inválidas", 401)
             tok = nova_sessao(us["id"])
